@@ -154,9 +154,10 @@ def same_call(a: dict | None, b: dict | None) -> bool:
                 and args_exact_match(a.get("arguments"), b.get("arguments")))
 
 
-def prediction_prompt_ids(tokenizer, prompt_ids, visible_ids, visible_text):
+def prediction_prompt_ids(tokenizer, prompt_ids, visible_ids, visible_text, *,
+                          fork_prefix='<tool_call>\n{"name": "'):
     """Preserve the exact visible token prefix, then force the SPORK call opener."""
-    suffix = '\n\n<tool_call>\n{"name": "'
+    suffix = '\n\n' + fork_prefix
     if "</think>" not in visible_text:
         suffix = "\n</think>" + suffix
     return list(prompt_ids) + list(visible_ids) + tokenizer.encode(suffix, add_special_tokens=False)

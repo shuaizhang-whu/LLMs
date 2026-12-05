@@ -229,6 +229,7 @@ class _SporkSidecar:
         else:
             prompt_len = len(self.tokenizer.encode(main_prompt_or_messages, add_special_tokens=False))
         payload = {"request_id": self.request_id, "draft_tokens": draft_tokens, "prompt_len": prompt_len}
+        payload["tool_call_open_token_id"] = getattr(self.adapter, "tool_call_open_token_id", 151657)
         try:
             async with self.session.post(
                 self.root + "/spork/set_tokens", json=payload,
@@ -503,7 +504,9 @@ def extract_final_answer(text: str) -> str:
 # any failure so the existing path is never broken.
 
 def tau2_action_reward(raw_task: dict, turns: list[dict]) -> dict | None:
-    """Compute tau2 ACTION reward (task success) for one task from its turns.
+    """Compute reference-action coverage, not official interactive task success.
+
+    Additional calls and user-facing correctness are not scored by this helper.
 
     Returns {"reward": 0.0/1.0, "n_matched": int, "n_golden": int,
              "n_pred_tool_calls": int} or None if it cannot be computed.

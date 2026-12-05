@@ -30,7 +30,7 @@ class D3Bridge:
         self.drafter.propose = self.propose
         runner._bookkeeping_sync = self.bookkeeping
 
-    def register(self, request_id, draft_tokens, prompt_len):
+    def register(self, request_id, draft_tokens, prompt_len, tool_call_open_token_id=151657):
         if not request_id or not draft_tokens or prompt_len < 0:
             return {'status':'error','error':'invalid_request_or_draft'}
         # Completion API adds cmpl- and prompt index; the engine may add a UUID.
@@ -40,7 +40,8 @@ class D3Bridge:
             return {'status':'error','error':'main_request_not_active_or_ambiguous','matches':len(ids)}
         internal = ids[0]
         # Do not discard a previously proposed draft awaiting verification.
-        self.states[internal] = {'tokens':list(draft_tokens),'prompt_len':prompt_len,'fired':False}
+        self.states[internal] = {'tokens':list(draft_tokens),'prompt_len':prompt_len,'fired':False,
+                                'tool_call_open_token_id':tool_call_open_token_id}
         self.counts['set_count'] += 1
         return {'status':'ok','request_id':request_id,'engine_request_id':internal,'n_tokens':len(draft_tokens)}
 
@@ -65,7 +66,7 @@ class D3Bridge:
                 continue
             end = int(num_tokens_no_spec[i])
             seq = token_ids_cpu[i, state['prompt_len']:end].tolist()
-            positions = [j for j,t in enumerate(seq) if t == 151657]
+            positions = [j for j,t in enumerate(seq) if t == state['tool_call_open_token_id']]
             if not positions:
                 continue
             body = seq[positions[-1]+1:]
@@ -115,13 +116,13 @@ class D3Bridge:
 
 class SporkWorkerExtension:
     """Imported by vLLM on every worker, independent of fork/spawn mode."""
-    def spork_set_draft_tokens(self, request_id, draft_tokens, prompt_len=0):
+    def spork_set_draft_tokens(self, request_id, draft_tokens, prompt_len=0, tool_call_open_token_id=151657):
         runner = self.model_runner
         if getattr(runner,'drafter',None) is None:
             return {'status':'inactive','has_drafter':False}
         if not hasattr(runner,'_spork_d3_bridge'):
             runner._spork_d3_bridge = D3Bridge(runner)
-        return runner._spork_d3_bridge.register(request_id,draft_tokens,prompt_len)
+        return runner._spork_d3_bridge.register(request_id,draft_tokens,prompt_len,tool_call_open_token_id)
 
     def spork_get_status(self):
         runner = self.model_runner

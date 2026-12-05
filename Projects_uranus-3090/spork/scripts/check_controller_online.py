@@ -93,7 +93,7 @@ def prepare(training, output, model_url):
     return manifest
 
 
-def get_status(manifest, require_idle=True):
+def get_status(manifest, require_idle=True, *, require_batch_invariant=True, require_d3=True):
     root = manifest["model_url"].rstrip("/").removesuffix("/v1")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(root + "/v1/models", timeout=15) as response:
@@ -102,11 +102,16 @@ def get_status(manifest, require_idle=True):
         raise ValueError("The server serves a different Actor")
     with opener.open(root + "/spork/status", timeout=30) as response:
         status = json.load(response)
-    if (not status.get("has_drafter")
-            or status.get("server_config", {}).get("batch_invariant_requested") is not True
-            or (require_idle and (status.get("active_requests") != 0
-                                  or status.get("pending_verifications") != 0))):
-        raise ValueError("An idle batch-invariant D3 server is required")
+    if status.get('error') or status.get('status') == 'error':
+        raise ValueError(f"Server status failed: {status}")
+    if status.get('has_drafter') is not require_d3:
+        raise ValueError(f"Server drafter mode differs from evaluation: expected has_drafter={require_d3}")
+    if (require_batch_invariant
+            and status.get('server_config', {}).get('batch_invariant_requested') is not True):
+        raise ValueError('A batch-invariant server is required for this evaluation')
+    if require_idle and (status.get('active_requests') != 0
+                         or status.get('pending_verifications') != 0):
+        raise ValueError('An idle server with no pending D3 state is required')
     return status
 
 

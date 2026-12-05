@@ -67,8 +67,21 @@ def _append_tool_messages(
     tool_result: str,
     *,
     tool_calls_structured: list[dict] | None = None,
+    history_mode: str = 'legacy',
+    canonical_call: dict | None = None,
 ) -> None:
     """Append history after a tool call, preserving OpenAI tool_calls when present."""
+    if history_mode == 'canonical':
+        if not canonical_call or not isinstance(canonical_call.get('arguments', {}), dict):
+            raise ValueError('Canonical tool history requires a parsed call')
+        # A shared input protocol, not a relaxed verifier: both the actual and
+        # provisional histories use the same complete structured tool message.
+        # Drop prior reasoning/prose explicitly; keep the raw output in records.
+        call = json.loads(json.dumps(canonical_call, sort_keys=True, ensure_ascii=False))
+        assistant_text = ''
+        tool_calls_structured = [{'type': 'function', 'function': call}]
+    elif history_mode != 'legacy':
+        raise ValueError(f'Unknown tool history mode: {history_mode}')
     if assistant_text:
         assistant_text = re.sub(r"^\s*<think>.*?</think>\s*", "", assistant_text, count=1, flags=re.DOTALL)
     if not tool_calls_structured:
@@ -1073,6 +1086,7 @@ class RetryTurnConfig:
     launch_controller: Any = None
     controller_prefix_tokens: int = 32
     controller_wait_tokens: int = 64
+    tool_history_mode: str = 'legacy'
 
 
 def _resolve_retry_main_stop(model_adapter: ModelAdapter, cfg: RetryTurnConfig) -> list[str]:
