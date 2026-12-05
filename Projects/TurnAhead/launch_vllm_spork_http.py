@@ -8,6 +8,7 @@ TP supported, V1 runner and synchronous scheduling required for D3 accounting.
 import os
 import sys
 import hashlib
+import json
 from pathlib import Path
 from importlib.metadata import version
 
@@ -41,6 +42,12 @@ STARTUP_SERVING = {
     "enforce_eager": "--enforce-eager" in sys.argv,
     "compilation_config": startup_option("--compilation-config"),
 }
+if os.environ.get("SPORK_EXPERIMENT_PROFILE") == "external_qwen32":
+    STARTUP_SERVING.update(
+        model=startup_option("--model"), dtype=startup_option("--dtype"),
+        gpu_memory_utilization=startup_option("--gpu-memory-utilization"),
+        speculative_config=json.loads(startup_option("--speculative-config") or "null"),
+    )
 sys.path.insert(0, ROOT)
 os.environ['PYTHONPATH'] = ROOT + os.pathsep + os.environ.get('PYTHONPATH','')
 os.environ.setdefault('VLLM_USE_V2_MODEL_RUNNER','0')
@@ -60,6 +67,8 @@ def select_worker(results):
     for r in results:
         if r.get('has_drafter') or r.get('status')=='error':
             return {**r,'workers':results}
+    if results and all(r.get('has_drafter') is False for r in results):
+        return {**results[0],'workers':results}
     return {'status':'error','error':'no_drafter','workers':results}
 
 

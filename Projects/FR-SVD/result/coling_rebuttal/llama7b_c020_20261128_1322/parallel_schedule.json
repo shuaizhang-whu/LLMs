@@ -1,0 +1,100 @@
+{
+  "objective": "Execute and monitor the LLaMA-7B comparison, discarded-direction diagnostic, cross-domain calibration and three high-compression models on physical GPUs 4 and 5.",
+  "monitor_interval_seconds": 900,
+  "formal_start_epoch": 1795843648,
+  "comparison": {
+    "window": "svd-compare",
+    "gpu": 4,
+    "methods": [
+      "fr_v16",
+      "aa_svd",
+      "gfwsvd"
+    ]
+  },
+  "timing_note": "GPU4 is shared from the cross-domain job onward. Report per-PID memory and mark overlapping wall times.",
+  "jobs": [
+    {
+      "id": "g4-domain",
+      "gpu": 4,
+      "window": "svd4-domain",
+      "experiment": "domain",
+      "metrics": "followup/alpaca_to_wt2/metrics.json"
+    },
+    {
+      "id": "g5-llama3",
+      "gpu": 5,
+      "window": "svd5-llama3",
+      "experiment": "high-compression",
+      "model": "/data/zhangs/LLMs/Models/Meta-Llama-3-8B",
+      "metrics": "followup/c060/Meta-Llama-3-8B/metrics.json"
+    },
+    {
+      "id": "g5-llama2",
+      "gpu": 5,
+      "window": "svd5-llama2",
+      "experiment": "high-compression",
+      "model": "/data/zhangs/LLMs/Models/Llama-2-7b",
+      "metrics": "followup/c060/Llama-2-7b/metrics.json"
+    },
+    {
+      "id": "g4-directions",
+      "gpu": 4,
+      "window": "svd4-fisher",
+      "experiment": "directions",
+      "prerequisite": "formal/fr_v16/model.pt",
+      "metrics": "followup/discarded_directions/metrics.json",
+      "phase_order": [
+        "collect dense NLL gradients immediately",
+        "wait for paired FR-SVD checkpoint",
+        "compute discarded-direction sensitivity"
+      ]
+    },
+    {
+      "id": "g5-qwen",
+      "gpu": 5,
+      "window": "svd5-qwen",
+      "experiment": "high-compression",
+      "model": "/data/zhangs/LLMs/Models/Qwen2.5-7B",
+      "prerequisite": "dispatch/g5-llama3/exit",
+      "metrics": "followup/c060/Qwen2.5-7B/metrics.json"
+    },
+    {
+      "id": "g5-saes",
+      "window": "svd5-saes",
+      "gpu": 5,
+      "experiment": "saes-alpaca",
+      "metrics": "followup/saes_alpaca_to_wt2/metrics.json"
+    },
+    {
+      "id": "g5-aa_svd-40",
+      "gpu": 5,
+      "window": "svd5-aa_svd-40",
+      "experiment": "aa_svd",
+      "metrics": "higher_ratios/c40/formal/aa_svd/metrics.json"
+    },
+    {
+      "id": "g5-gfwsvd-40",
+      "gpu": 5,
+      "window": "svd5-gfwsvd-40",
+      "experiment": "gfwsvd-independent",
+      "metrics": "higher_ratios/c40/formal/gfwsvd/metrics.json"
+    },
+    {
+      "id": "g4-aa_svd-60",
+      "gpu": 4,
+      "window": "svd4-aa_svd-60",
+      "experiment": "aa_svd",
+      "metrics": "higher_ratios/c60/formal/aa_svd/metrics.json"
+    },
+    {
+      "id": "g4-gfwsvd-60",
+      "gpu": 4,
+      "window": "svd4-gfwsvd-60",
+      "experiment": "gfwsvd-independent",
+      "metrics": "higher_ratios/c60/formal/gfwsvd/metrics.json"
+    }
+  ],
+  "interactive_monitor_until_epoch": 1795858048,
+  "background_monitor_until": "All registered jobs reach a terminal state.",
+  "shared_gpu4_dispatch_epoch": 1795848320
+}

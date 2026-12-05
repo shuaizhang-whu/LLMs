@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from spork_core import paths
-from spork_core.benchmarks import telecom_solo
+from spork_core.benchmarks import external, telecom_solo
 from spork_core.benchmarks.tau2 import get_environment, load_system_prompt, load_tools
 from spork_core.evaluation_artifacts import (archive_unfinished, complete_record,
     digest, freeze_plan, planned_records, read_completed, record_path,
@@ -40,6 +40,7 @@ from spork_core.executors import Tau2ToolExecutor
 from spork_core.gemma4 import Gemma4Adapter
 from spork_core.prefix_replay import COUNTERS, PrefixHttpClient, counter_delta
 from spork_core.qwen import QwenToolCallAdapter
+from spork_core.qwen35_json import JsonQwen35Adapter
 from spork_core.qwen35_native import NativeQwen35Adapter
 from spork_core.successor_task import run_successor_task
 from spork_core.turn_runner import RetryTurnConfig
@@ -48,7 +49,7 @@ from spork_unified_eval import load_tau2_tasks, tau2_action_reward
 from scripts.run_successor_smoke import signature
 
 
-ADAPTERS = {"qwen3": QwenToolCallAdapter, "qwen35": NativeQwen35Adapter, "gemma4": Gemma4Adapter}
+ADAPTERS = {"qwen3": QwenToolCallAdapter, "qwen35": NativeQwen35Adapter, "qwen35-json": JsonQwen35Adapter, "gemma4": Gemma4Adapter}
 
 
 def evaluation_session():
@@ -93,16 +94,28 @@ def analyze(output, manifest):
                     p.get("child_launch_phase") == "before_parent_completion"
                     for r in chosen for p in r["prefetch"].get("pairs", [])),
                 "turn_limits": sum(bool(r.get("turn_limit_reached")) for r in chosen)}
+            if manifest.get("workload") in external.WORKLOADS:
+                scores = [r["benchmark_score"] for r in chosen if "benchmark_score" in r]
+                totals[mode]["scored"] = len(scores)
+                totals[mode]["quality"] = {k: statistics.mean(s[k] for s in scores)
+                                           for k in scores[0]} if scores else {}
             if manifest.get("workload") == "telecom-solo":
                 rewards = [r["solo_reward"]["reward"] for r in chosen if "solo_reward" in r]
                 totals[mode]["scored"] = len(rewards)
                 totals[mode]["mean_reward"] = statistics.mean(rewards) if rewards else None
         paired = [g for g in groups.values() if set(g) == set(manifest["configs"])
                   and not any(r["errors"] for r in g.values())
-                  and (split == "all" or g["spork"]["split"] == split)]
+                  and (split == "all" or next(iter(g.values()))["split"] == split)]
         matched = {"n": len(paired), "mean_s": {
             c: statistics.mean(g[c]["wall_s"] for g in paired) if paired else None
             for c in manifest["configs"]}}
+        if manifest.get("workload") in external.WORKLOADS and paired:
+            means = matched["mean_s"]
+            matched["relative_time_saved"] = {
+                "spork_vs_Origin": 1 - means["spork"] / means["Origin"],
+                "raw_vs_Origin": 1 - means["raw"] / means["Origin"],
+                "raw_vs_spork": 1 - means["raw"] / means["spork"],
+            }
         report["splits"][split] = {"totals": totals, "common_error_free_pairs": matched}
     for (group, repeat), methods in groups.items():
         base = methods.get("spork")
@@ -154,7 +167,13 @@ def analyze(output, manifest):
 
 def prepare(args):
     solo = getattr(args, "workload", None) == "telecom-solo"
-    if solo:
+    independent = getattr(args, "workload", None) in external.WORKLOADS
+    if independent:
+        if (args.configs.split(",") != external.ARMS or args.model_family != "qwen3"
+                or args.serving_mode != "invariant" or args.scope != "all"):
+            raise ValueError("External evaluation uses Qwen3 invariant serving and Origin,spork,raw")
+        selected, task_map, external_files = external.task_plan(args.workload, args.seed, args.task_ids)
+    elif solo:
         selected, task_map = telecom_solo.task_plan(args.scope, args.task_ids)
     else:
         split = json.loads(args.task_split.read_text())
@@ -170,8 +189,12 @@ def prepare(args):
             selected.sort(key=lambda t: (t["domain"], int(t["task_id"])))
         task_map = {f'{t["domain"]}:{t["task_id"]}': t for t in load_tau2_tasks(args.seed)}
     configs = args.configs.split(",")
-    if (not selected or "spork" not in configs or len(configs) != len(set(configs))
-            or set(configs) - {"spork", "nospec", "raw", "raw_fallback", "confirmed", "serial", "actor_only", "raw_no_probe"}):
+    json_moe = getattr(args, "model_family", "qwen3") == "qwen35-json"
+    if json_moe and (configs not in (["Origin"], ["spork", "raw"], ["Origin", "spork", "raw"]) or args.serving_mode != "standard"
+                     or args.workload != "airline-retail"):
+        raise ValueError("MoE JSON comparison requires airline-retail, standard service, Origin,spork,raw")
+    if (not selected or ("spork" not in configs and not json_moe) or len(configs) != len(set(configs))
+            or set(configs) - ({"Origin"} if independent or json_moe else set()) - {"spork", "nospec", "raw", "raw_fallback", "confirmed", "serial", "actor_only", "raw_no_probe"}):
         raise ValueError("Select unique configs from spork,nospec,raw,raw_fallback,confirmed,serial,actor_only,raw_no_probe including spork")
     family = getattr(args, "model_family", "qwen3")
     reference_gdn = family == "qwen35" and os.environ.get("SPORK_Q35_REFERENCE_GDN", "0") == "1"
@@ -209,7 +232,10 @@ def prepare(args):
            if family == "gemma4" else [])))
     data_files = [p for d in {t["domain"] for t in selected}
                   for p in (paths.TAU2_ROOT / "data/tau2/domains" / d).rglob("*") if p.is_file()]
-    if not solo:
+    if independent:
+        data_files = external_files
+        sources.append(ROOT / "scripts/run_external_qwen32.sh")
+    elif not solo:
         data_files.append(args.task_split)
     manifest = {
         "purpose": "multi_turn_successor_evaluation", "created_at": datetime.now().isoformat(),
@@ -222,7 +248,7 @@ def prepare(args):
         "gdn_execution": ({"decode_kernel": os.environ.get("VLLM_GDN_DECODE_KERNEL", "cuda"),
             "packed_recurrent_decode": os.environ.get("VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE", "1"),
             "reference_core": reference_gdn}
-            if family == "qwen35" else None),
+            if family in ("qwen35", "qwen35-json") else None),
         "serving_mode": "standard" if standard else "invariant",
         "batch_invariant_expected": not standard and (family != "qwen35" or reference_gdn),
         "determinism_scope": ("Standard kernels: outputs may depend on batch composition, "
@@ -239,8 +265,8 @@ def prepare(args):
             "block_size": os.environ.get("SPORK_Q35_BLOCK_SIZE", "640"),
             "hf_overrides": json.dumps({"head_dtype": os.environ.get("SPORK_Q35_HEAD_DTYPE", "model")}, separators=(",", ":")),
             "enforce_eager": reference_gdn,
-            "compilation_config": '{"mode":0,"cudagraph_mode":0}' if reference_gdn else None} if family == "qwen35" else None),
-        "history_policy": (ADAPTERS[family].history_policy if family in ("qwen35", "gemma4")
+            "compilation_config": '{"mode":0,"cudagraph_mode":0}' if reference_gdn else None} if family in ("qwen35", "qwen35-json") else None),
+        "history_policy": (ADAPTERS[family].history_policy if family in ("qwen35", "qwen35-json", "gemma4")
                            else "existing_Qwen3_SPORK_history"),
         "require_identical_trajectories": getattr(args, "require_identical_trajectories", False),
         "config_semantics": {
@@ -267,13 +293,40 @@ def prepare(args):
         "input_sha256": {str(p): digest(p) for p in sorted(set(data_files))},
         "model_config_sha256": {f: digest(Path(args.model) / f)
             for f in (("config.json", "tokenizer_config.json", "generation_config.json")
-                      + (("chat_template.jinja", "tokenizer.json") if family == "gemma4" else ()))
+                      + (("chat_template.jinja", "tokenizer.json") if family in ("gemma4", "qwen35-json") else ()))
             if (Path(args.model) / f).is_file()},
         "absent_optional_model_files": [f for f in ("generation_config.json",)
             if not (Path(args.model) / f).is_file()],
         "code_sha256": {str(p.relative_to(ROOT)): digest(p) for p in sources}}
+    if json_moe:
+        manifest["serving_profile"].update(dtype="bfloat16", speculative_config=None)
+        manifest.update(service_speculation=dict.fromkeys(configs), child_d3="disabled for all actors",
+            native_parser="JSON validated against tau2 runtime tool schemas", workload="airline-retail",
+            config_semantics={"Origin": "Serial", "spork": "HTTP D1+D2",
+                              "raw": "HTTP D1+D2 plus early next Actor and isolated tool"})
     if solo:
         manifest.update(workload="telecom-solo", quality_scope="Official tau2 solo ticket, manual policy, task-specific reward_basis")
+    if independent:
+        manifest.update(workload=args.workload,
+            quality_scope=("BFCL v4 Multi-Turn Base state and cumulative response checks after each user turn"
+                if args.workload == "bfcl" else "HotpotQA distractor dev, seeded 200, local title search and numbered paragraph read, answer/support/joint EM and F1"),
+            hardware="NVIDIA A40", vllm_version="0.29.0", temperature=0.0, thinking=True,
+            selection=("all 200 official multi_turn_base cases in release order (bfcl-eval 2026.3.23)"
+                       if args.workload == "bfcl" else "sample 200 sorted distractor development IDs without replacement with random.Random(seed)"),
+            serving_profile={"visible_devices": "4,5", "tensor_parallel_size": "2", "dtype": "bfloat16", "max_model_len": "40960",
+                "max_num_seqs": "4", "max_num_batched_tokens": "512", "gpu_memory_utilization": "0.92",
+                "token_speculation": {"Origin": None, "spork": external.NGRAM, "raw": external.NGRAM}},
+            turn_budget_unit="actor steps per user message; stop the case on exhaustion",
+            schedule_policy="Origin on a dedicated service, spork/raw alternate first position by case",
+            measurement="Whole case across all user messages; cache reset and one initial-token warmup before timing; grading after timing.")
+        manifest["config_semantics"] = {
+            "Origin": "Serial agent, no predictor, no early tool/next actor, no server draft model",
+            "spork": manifest["config_semantics"]["spork"], "raw": manifest["config_semantics"]["raw"]}
+
+        # The two methods alternate in their own service phase.
+        for i in range(0, len(schedule), 3):
+            order = ["Origin", "spork", "raw"] if (i//3)%2 == 0 else ["Origin", "raw", "spork"]
+            schedule[i:i+3] = sorted(schedule[i:i+3], key=lambda item: order.index(item["config"]))
     frozen = freeze_plan(args.output, manifest, ROOT, sources)
     for source in parser_sources:
         target = args.output / "external_code" / "vllm" / source.relative_to(parser_root)
@@ -285,7 +338,7 @@ def prepare(args):
     return frozen, task_map
 
 
-async def execute(args, manifest, task_map):
+async def execute(args, manifest, task_map, schedule=None):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     client = VllmClient(args.base_url, args.model, 900)
@@ -295,6 +348,8 @@ async def execute(args, manifest, task_map):
     client.extra_body = dict(manifest.get("request_fields") or {})
     http.extra_body = dict(client.extra_body)
     adapter_cls = ADAPTERS[manifest.get("model_family", "qwen3")]
+    independent = getattr(args, "workload", None) in external.WORKLOADS
+    schedule = manifest["schedule"] if schedule is None else schedule
     session_id = uuid.uuid4().hex
     async with evaluation_session() as session:
         status = await http.status(session)
@@ -302,6 +357,19 @@ async def execute(args, manifest, task_map):
                 != manifest.get("batch_invariant_expected", True)
                 or status.get("active_requests") != 0 or status.get("pending_verifications") != 0):
             raise RuntimeError("A dedicated D3 server matching the frozen batch mode with clean draft state is required")
+        json_moe = manifest["model_family"] == "qwen35-json"
+        if json_moe:
+            config = status["server_config"]
+            startup = config["startup_serving"]
+            if (config["vllm_version"] != "0.29.0" or startup["model"] != manifest["model"]
+                    or config["tool_call_open_token_id"] != adapter_cls.tool_open_token_id
+                    or any(startup[k] != v for k, v in manifest["serving_profile"].items())
+                    or config["gdn_execution"] != manifest["gdn_execution"]
+                    or len(status["workers"]) != int(startup["tensor_parallel_size"])
+                    or any(w["has_drafter"] or w["effective_speculation"] is not None for w in status["workers"])):
+                raise RuntimeError("MoE JSON comparison requires matching plain serving on every rank")
+        if independent:
+            external.verify_server(status, manifest, args.external_phase, ROOT)
         if not status.get("server_config", {}).get("prefix_cache_reset_available"):
             raise RuntimeError("Restart using the updated launcher with /spork/reset_prefix_cache before this evaluation")
         if (manifest.get("gdn_execution") or {}).get("reference_core"):
@@ -311,7 +379,7 @@ async def execute(args, manifest, task_map):
                    {"started_at": datetime.now().isoformat(), "status": status})
         elapsed = 0.0
         finished = 0
-        for position, item in enumerate(manifest["schedule"]):
+        for position, item in enumerate(schedule):
             path = record_path(args.output, item)
             if read_completed(path, item) is not None:
                 continue
@@ -326,17 +394,26 @@ async def execute(args, manifest, task_map):
             record["attempt_path"] = str(partial)
             domain = item["domain"]
             task = task_map[item["group_id"]]
-            if domain == "telecom":
+            if independent:
+                adapter, messages, executor, later_messages = external.setup(domain, tok, task, args.tool_floor)
+            elif domain == "telecom":
                 adapter, messages, executor = telecom_solo.setup(tok, task, args.tool_floor)
             else:
-                adapter = adapter_cls(tok, load_tools(domain))
+                environment = get_environment(domain)
+                tools = load_tools(domain)
+                if json_moe:
+                    # Keep the benchmark tool inventory and order. Use the executor's
+                    # real argument schemas, including nested objects such as FlightInfo.
+                    runtime_tools = {tool.name: tool.openai_schema for tool in environment.get_tools()}
+                    tools = [runtime_tools[tool["function"]["name"]] for tool in tools]
+                adapter = adapter_cls(tok, tools)
                 messages = [{"role": "system", "content": load_system_prompt(domain)},
                             {"role": "user", "content": task["user_message"]}]
-                executor = Tau2ToolExecutor(get_environment(domain), floor_s=args.tool_floor)
+                executor = Tau2ToolExecutor(environment, floor_s=args.tool_floor)
 
             def make_cfg(current_messages, turn):
                 rid = "successor-full-" + uuid.uuid4().hex
-                if item["config"] == "nospec":
+                if item["config"] in ("Origin", "nospec"):
                     return RetryTurnConfig(max_retries=0, confidence_threshold=.9, retry_token_step=50,
                         probe_max_tokens=160, baseline_max_tokens=args.max_tokens, context_window_tokens=40960,
                         enable_thinking=True, seed=args.seed, main_request_id=rid, launch_mode="off")
@@ -356,7 +433,8 @@ async def execute(args, manifest, task_map):
                     return {**await http.status(session), "clear_status": result["status"]}
                 return RetryTurnConfig(max_retries=5, confidence_threshold=.9, retry_token_step=50,
                     probe_max_tokens=160, baseline_max_tokens=args.max_tokens, context_window_tokens=40960,
-                    enable_thinking=True, seed=args.seed, d3_set=register, d3_clear=clear,
+                    enable_thinking=True, seed=args.seed,
+                    d3_set=None if json_moe else register, d3_clear=None if json_moe else clear,
                     main_request_id=rid, launch_mode="original")
 
             def checkpoint(entry):
@@ -375,16 +453,20 @@ async def execute(args, manifest, task_map):
             write_json(partial, record)
             await http.complete(session, ids, max_tokens=1, seed=args.seed)
             status = await http.status(session)
-            print(f'[{position + 1}/{len(manifest["schedule"])}] {item["split"]} {item["group_id"]} {item["config"]}', flush=True)
+            print(f'[{position + 1}/{len(schedule)}] {item["split"]} {item["group_id"]} {item["config"]}', flush=True)
             record["started_at"] = datetime.now().isoformat()
             started = time.perf_counter()
             record["stage"] = "running"
             try:
-                await run_successor_task(session, client, adapter, messages, executor, make_cfg,
-                    mode=("baseline" if item["config"] in ("spork", "nospec") else
-                          "raw" if item["config"] == "raw_fallback" else item["config"]),
-                    recover_child_failure=item["config"] == "raw_fallback",
-                    max_turns=args.max_turns, on_turn=checkpoint, trace=record["prefetch"])
+                if independent:
+                    await external.run_case(session, client, adapter, messages, executor, make_cfg,
+                        item["config"], later_messages, args.max_turns, checkpoint, record["prefetch"])
+                else:
+                    await run_successor_task(session, client, adapter, messages, executor, make_cfg,
+                        mode=("baseline" if item["config"] in ("Origin", "spork", "nospec") else
+                              "raw" if item["config"] == "raw_fallback" else item["config"]),
+                        recover_child_failure=item["config"] == "raw_fallback",
+                        max_turns=args.max_turns, on_turn=checkpoint, trace=record["prefetch"])
                 record["errors"].extend(record["prefetch"].get("errors", []))
             except asyncio.CancelledError:
                 record.update(stage="interrupted", wall_s=time.perf_counter() - started)
@@ -409,7 +491,7 @@ async def execute(args, manifest, task_map):
                         or any(record["d3_counters"].get(k) for k in ("accounting_errors", "dropped_injections"))
                         or after.get("active_requests") != 0 or after.get("pending_verifications") != 0):
                     raise RuntimeError("Residual, dropped or reset D3 state")
-                if item["config"] == "nospec" and any(record["d3_counters"].values()):
+                if (json_moe or item["config"] in ("Origin", "nospec")) and any(record["d3_counters"].values()):
                     raise RuntimeError("Draft activity during a no-speculation run")
             except Exception as exc:
                 dirty = True
@@ -418,16 +500,18 @@ async def execute(args, manifest, task_map):
             for turn in record["turns"]:
                 if not turn.get("completion_valid") or turn.get("spec_cleanup_error"):
                     record["errors"].append("turn_completion_or_cleanup")
-                if item["config"] == "nospec":
+                if item["config"] in ("Origin", "nospec"):
                     if turn.get("num_probes") or turn.get("spec_dispatched") or turn.get("d3_set_count"):
                         record["errors"].append("speculative_work_in_nospec")
-                elif (turn.get("d3_status") or {}).get("clear_status") not in ("ok", "cleared"):
+                elif not json_moe and (turn.get("d3_status") or {}).get("clear_status") not in ("ok", "cleared"):
                     dirty = True
                     record["errors"].append("unconfirmed_d3_cleanup")
             if not record["turns"] and not record["errors"]:
                 record["errors"].append("empty_task")
             try:
-                if domain == "telecom":
+                if independent:
+                    record["benchmark_score"] = external.score(domain, task, record)
+                elif domain == "telecom":
                     record["solo_reward"] = telecom_solo.score(task, record)
                 else:
                     record["action_reward"] = (tau2_action_reward(task.get("raw_task") or {}, record["turns"])
@@ -438,21 +522,29 @@ async def execute(args, manifest, task_map):
             record["stage"] = "completed"
             write_json(partial, record)
             complete_record(path, record)
-            report = analyze(args.output, manifest)
             print(json.dumps({"wall_s": record["wall_s"], "turns": len(record["turns"]),
                               "adopted_pairs": record["prefetch"].get("adopted", 0),
                               "turn_limit": record["turn_limit_reached"], "errors": record["errors"]}), flush=True)
             if dirty:
+                analyze(args.output, manifest)
                 raise RuntimeError("Server/cleanup integrity failed; outcome was sealed before stopping")
-            require_matching_trajectories(report, manifest)
+            if independent and not manifest["require_identical_trajectories"]:
+                # Seals allow a phase to resume in order. Read long BFCL traces for
+                # the full paired report once per service phase.
+                done, total = position + 1, len(schedule)
+            else:
+                report = analyze(args.output, manifest)
+                require_matching_trajectories(report, manifest)
+                done, total = report["recorded"], report["expected"]
             elapsed += time.perf_counter() - trial_start
             finished += 1
-            done, total = report["recorded"], report["expected"]
             now = datetime.now(ZoneInfo("Asia/Shanghai"))
             eta = now + timedelta(seconds=(total - done) * elapsed / finished)
             label = "完成时间" if done == total else "预计本阶段完成"
             print(f"进度 {done}/{total}（{done / total:.1%}） | {label} {eta:%m-%d %H:%M} 北京时间", flush=True)
         write_json(args.output / "server_sessions" / (session_id + "_end.json"), await http.status(session))
+        if independent:
+            analyze(args.output, manifest)
 
 
 def require_matching_trajectories(report, manifest):
@@ -473,7 +565,9 @@ def require_matching_trajectories(report, manifest):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--workload", choices=["airline-retail", "telecom-solo"], default="airline-retail")
+    p.add_argument("--workload", choices=["airline-retail", "telecom-solo", *external.WORKLOADS], default="airline-retail")
+    p.add_argument("--external-phase", choices=["origin", "methods"],
+                   help="Select the matching server for an external workload; shares one frozen plan")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--scope", choices=["all", "train", "validation", "test"], default="all")
     p.add_argument("--task-ids", help="Optional explicit IDs restricted to the chosen split")
@@ -485,7 +579,7 @@ def main():
     p.add_argument("--tool-floor", type=float, default=2.)
     p.add_argument("--presence-penalty", type=float, default=0.0)
     p.add_argument("--model", default="/mnt/data/zhangshuai/LLMs/Models/Qwen3-32B")
-    p.add_argument("--model-family", choices=["qwen3", "qwen35", "gemma4"], default="qwen3")
+    p.add_argument("--model-family", choices=list(ADAPTERS), default="qwen3")
     p.add_argument("--serving-mode", choices=["invariant", "standard"], default="invariant",
                    help="standard: server started without VLLM_BATCH_INVARIANT; trajectories may differ between configs")
     p.add_argument("--require-identical-trajectories", action="store_true")
@@ -497,13 +591,19 @@ def main():
         p.error("presence_penalty must be between -2 and 2")
     if min(args.max_turns, args.repetitions, args.max_tokens) < 1 or args.tool_floor < 0:
         p.error("Positive budgets and a nonnegative tool floor are required")
+    if args.run and args.workload in external.WORKLOADS and not args.external_phase:
+        p.error("Choose the external service phase: origin or methods")
     manifest, task_map = prepare(args)
-    print(f'Prepared {len(manifest["tasks"])} tasks, {len(manifest["schedule"])} runs, up to {args.max_turns} turns each: {args.output}', flush=True)
+    unit = "actor steps per user message" if args.workload in external.WORKLOADS else "turns each"
+    print(f'Prepared {len(manifest["tasks"])} tasks, {len(manifest["schedule"])} runs, up to {args.max_turns} {unit}: {args.output}', flush=True)
     if not args.run:
         return
     if (args.output / "records").is_dir():
         require_matching_trajectories(analyze(args.output, manifest), manifest)
-    if all(read_completed(record_path(args.output, item), item) is not None for item in manifest["schedule"]):
+    schedule = manifest["schedule"]
+    if args.workload in external.WORKLOADS:
+        schedule = [item for item in schedule if (item["config"] == "Origin") == (args.external_phase == "origin")]
+    if all(read_completed(record_path(args.output, item), item) is not None for item in schedule):
         analyze(args.output, manifest)
         return
     port = urlparse(args.base_url).port or 80
@@ -513,7 +613,7 @@ def main():
                 lock = sibling / "results" / f"controller_online_{port}.lock"
                 lock.parent.mkdir(parents=True, exist_ok=True)
                 fcntl.flock(stack.enter_context(lock.open("a+")).fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        asyncio.run(execute(args, manifest, task_map))
+        asyncio.run(execute(args, manifest, task_map, schedule))
 
 
 if __name__ == "__main__":

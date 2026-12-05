@@ -85,14 +85,18 @@ def measure_fr(path, keep, calibration, test, destination, provenance):
     return result
 
 
-def domain(root):
-    destination = root / "followup" / "alpaca_to_wt2"
+def alpaca_calibration():
     tokenizer = AutoTokenizer.from_pretrained(paired.MODEL, use_fast=False, local_files_only=True)
     data = json.loads(ALPACA.read_text())
     records = ("\n".join(row[key] for key in ("instruction", "input", "output") if row[key])
                for row in data)
     ids = tokenizer("\n\n".join(records), return_tensors="pt", verbose=False).input_ids[0]
-    calibration, offsets = sample_windows(ids)
+    return sample_windows(ids)
+
+
+def domain(root):
+    destination = root / "followup" / "alpaca_to_wt2"
+    calibration, offsets = alpaca_calibration()
     test = torch.load(root / "wt2_tokens.pt", weights_only=True)["test"]
     different_domain = measure_fr(paired.MODEL, paired.KEEP, calibration, test, destination,
                                   {"corpus": str(ALPACA), "train_offsets": offsets})

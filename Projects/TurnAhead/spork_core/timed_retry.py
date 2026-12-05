@@ -108,7 +108,7 @@ def _validate(adapter, cfg):
     validate_launch_settings(cfg.launch_mode, cfg.launch_controller,
                              cfg.controller_prefix_tokens, cfg.controller_wait_tokens)
     if (getattr(adapter, "uses_chat_api", False)
-            or adapter.name not in {"qwen3_tool_call", "qwen3.5_native_tool_call", "gemma4_native_tool_call"}
+            or adapter.name not in {"qwen3_tool_call", "qwen3.5_native_tool_call", "qwen3.5_json_tool_call", "gemma4_native_tool_call"}
             or not cfg.enable_thinking):
         raise ValueError("Launch timing requires a supported completion adapter with thinking enabled")
     if (cfg.continue_after_dispatch or cfg.hybrid_name_loose_first

@@ -128,12 +128,15 @@ class SporkWorkerExtension:
     def spork_get_status(self):
         runner = self.model_runner
         bridge = getattr(runner,'_spork_d3_bridge',None)
+        spec = runner.vllm_config.speculative_config
+        effective = None if spec is None else {k: getattr(spec, k) for k in
+            ("method", "num_speculative_tokens", "prompt_lookup_min", "prompt_lookup_max")}
         if bridge:
-            return bridge.snapshot()
+            return {**bridge.snapshot(), "effective_speculation": effective}
         # A freshly restarted server has no bridge until its first registration.
         # Report explicit zeros so an initial off/prediction-only run can verify
         # that no action drafts or pending state exist. This does not install it.
-        return {'patched':False,'has_drafter':getattr(runner,'drafter',None) is not None,
+        return {'effective_speculation':effective,'patched':False,'has_drafter':getattr(runner,'drafter',None) is not None,
                 'active_requests':0,'pending_verifications':0,
                 **dict.fromkeys(('set_count','inject_count','draft_token_count',
                                  'verified_injections','verified_draft_tokens','accepted_draft_tokens',

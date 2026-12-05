@@ -36,6 +36,12 @@ rows = subprocess.check_output(['nvidia-smi', '--id=' + sys.argv[2], '--query-gp
 if any(int(r.split(',')[1]) > 2048 for r in rows.splitlines()):
     raise SystemExit('Selected GPUs are occupied; not starting another server')
 PY
+spec_args=(--speculative-config '{"method":"ngram","num_speculative_tokens":20,"prompt_lookup_max":20,"prompt_lookup_min":2}')
+case "${SPORK_TOKEN_SPECULATION:-ngram}" in
+  off) spec_args=() ;;
+  ngram) ;;
+  *) echo "Unknown SPORK_TOKEN_SPECULATION" >&2; exit 2 ;;
+esac
 mkdir -p results
 SPORK_SERVE_LOG=$(mktemp "$PWD/results/server_eval_${SPORK_SERVING_MODE}_$(date +%Y%m%d_%H%M%S)_XXXXXX.log")
 printf 'Server log: %s\n' "$SPORK_SERVE_LOG"
@@ -44,8 +50,8 @@ printf 'Server log: %s\n' "$SPORK_SERVE_LOG"
   --model "$SPORK_CODEX_MODEL" \
   --served-model-name "$SPORK_CODEX_MODEL" \
   --host 127.0.0.1 --port "$SPORK_CHECK_PORT" --tensor-parallel-size "$SPORK_SERVE_TP" \
-  --dtype bfloat16 --max-model-len 40960 --gpu-memory-utilization 0.80 \
+  --dtype bfloat16 --max-model-len 40960 --gpu-memory-utilization "${SPORK_GPU_MEMORY_UTILIZATION:-0.80}" \
   --trust-remote-code --max-logprobs 20 --max-num-seqs 4 \
   --max-num-batched-tokens 512 --no-async-scheduling \
-  --speculative-config '{"method":"ngram","num_speculative_tokens":20,"prompt_lookup_max":20,"prompt_lookup_min":2}' \
+  "${spec_args[@]}" \
   2>&1 | tee "$SPORK_SERVE_LOG"
