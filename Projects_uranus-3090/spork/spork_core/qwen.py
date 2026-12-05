@@ -318,6 +318,8 @@ class QwenToolCallAdapter:
     """Qwen chat-template adapter for the generic SPORK turn runner."""
 
     name = "qwen3_tool_call"
+    fork_prefix = FORK_PREFIX
+    tool_call_open_token_id = TOOL_CALL_OPEN_TOKEN_ID
     main_stop = ("</tool_call>",)
     probe_stop = ("</tool_call>",)
     uses_chat_api = False
@@ -419,3 +421,96 @@ class Qwen35ToolCallAdapter(QwenToolCallAdapter):
             "post_tool_call_tokens": total - close_idx - 1,
             "total_decode_tokens": total,
         }
+
+
+class Qwen35CompletionAdapter(Qwen35ToolCallAdapter):
+    """Qwen3.5 on the precise-token successor runner.
+
+    The completion API strips the closing stop string. Require a complete
+    function body nonetheless, and decode non-string arguments using the tool
+    schema. In particular, numeric-looking IDs must remain strings.
+    """
+
+    fork_prefix = QWEN35_FORK_PREFIX
+    tool_call_open_token_id = QWEN35_TOOL_CALL_OPEN_TOKEN_ID
+    main_stop_token_ids = ()  # Never stop at the opening tag.
+
+    def _parse(self, text: str) -> dict | None:
+        body = (text or "").partition("<tool_call>")[2]
+        match = re.fullmatch(
+            r"\s*<function=([\w.-]+)>(.*?)</function>\s*(?:</tool_call>\s*)?",
+            body, re.DOTALL,
+        )
+        if not match:
+            return None
+        name, params = match.groups()
+        schemas = {t.get("function", t)["name"]: t.get("function", t)
+                   for t in self.tools}
+        if name not in schemas:
+            return None
+        schema = schemas[name].get("parameters", {})
+        properties = schema.get("properties", {})
+        arguments = {}
+        end = 0
+        for parameter in QWEN35_PARAM_RE.finditer(params):
+            if params[end:parameter.start()].strip():
+                return None
+            key, raw = parameter.groups()
+            if key in arguments or key not in properties:
+                return None
+            raw = raw.strip()
+            # A repeated opener is malformed XML, not part of the string value.
+            # In the 9B compatibility run it turned last_name into
+            # '<parameter=last_name>\nKovacs' and reached the real tool.
+            if re.search(r"</?(?:parameter|function|tool_call)\b", raw):
+                return None
+            kind = properties.get(key, {}).get("type", "string")
+            if kind == "string":
+                value = raw
+            else:
+                try:
+                    value = json.loads(raw)
+                except (ValueError, TypeError):
+                    return None
+                types = {"array": (list,), "object": (dict,), "integer": (int,),
+                         "number": (int, float), "boolean": (bool,), "null": (type(None),)}
+                if kind in types and type(value) not in types[kind]:
+                    return None
+            arguments[key] = value
+            end = parameter.end()
+        if params[end:].strip() or not set(schema.get("required", [])).issubset(arguments):
+            return None
+        return {"name": name, "arguments": arguments}
+
+    def parse_main_tool_call(self, text: str) -> dict | None:
+        return self._parse(text)
+
+    def parse_probe_tool_call(self, text: str) -> dict | None:
+        return self._parse(self.fork_prefix + (text or ""))
+
+    def format_d3_draft(self, call: dict) -> str:
+        body = "\n<function=" + call["name"] + ">"
+        for key, value in call.get("arguments", {}).items():
+            value = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            body += f"\n<parameter={key}>\n{value}\n</parameter>"
+        return body + "\n</function>"
+
+    def token_metrics(self, text: str) -> dict[str, Any]:
+        ids = self.tokenizer.encode(text or "", add_special_tokens=False)
+        total = len(ids)
+        start = ids.index(self.tool_call_open_token_id) if self.tool_call_open_token_id in ids else total
+        closed = QWEN35_TOOL_CALL_CLOSE_TOKEN_ID in ids[start:]
+        end = ids.index(QWEN35_TOOL_CALL_CLOSE_TOKEN_ID, start) + 1 if closed else total
+        return dict(cot_tokens=start, tool_call_tokens=end-start,
+                    post_tool_call_tokens=total-end, total_decode_tokens=total,
+                    tool_call_closed=closed, tool_call_parse_ok=self._parse(text) is not None)
+
+
+def completion_adapter(tokenizer: Any, tools: list[dict]):
+    """Choose the wire format from the actual tokenizer, not the model alias."""
+    ids = tokenizer.encode("<tool_call>", add_special_tokens=False)
+    if ids == [QWEN35_TOOL_CALL_OPEN_TOKEN_ID]:
+        return Qwen35CompletionAdapter(tokenizer, tools)
+    if ids == [TOOL_CALL_OPEN_TOKEN_ID]:
+        return QwenToolCallAdapter(tokenizer, tools)
+    raise ValueError(f"Unsupported tool-call tokenizer: {ids}")

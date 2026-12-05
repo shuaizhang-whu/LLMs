@@ -33,7 +33,7 @@ class _TurnResources:
     failure/cancellation. HTTP streaming can be cancelled and closed normally.
     """
 
-    def __init__(self, clear):
+    def __init__(self, clear, failure_evidence=None):
         self.main_task = None
         self.workers = []
         self.clear = clear
@@ -41,6 +41,7 @@ class _TurnResources:
         self.cleanup_ms = 0.0
         self.tool_cleanup_ms = 0.0
         self.worker_errors = []
+        self.failure_evidence = failure_evidence
 
     async def __aenter__(self):
         return self
@@ -66,7 +67,8 @@ class _TurnResources:
                                   for (kind, _), out in zip(self.workers, outcomes)
                                   if isinstance(out, BaseException)]
         self.tool_cleanup_ms = (time.perf_counter() - tool_start) * 1000
-        # No Actor or tool from this turn may survive into the next turn.
+        # The parent Actor and tools have stopped. An optional successor Actor
+        # is owned by SuccessorSlot and has no D3 registration before adoption.
         # The sidecar clear is server-wide; callers must use a dedicated server.
         if self.clear is not None:
             self.d3_status = await self.clear()
@@ -96,6 +98,11 @@ class _TurnResources:
             exc.add_note(f"Also failed to clean up SPORK: {cleanup_error}")
         if interrupted and exc is None:
             raise asyncio.CancelledError
+        if exc is not None and self.failure_evidence is not None:
+            exc.spork_evidence = {**self.failure_evidence(),
+                                  "cleanup_ms": self.cleanup_ms,
+                                  "d3_status": self.d3_status,
+                                  "worker_errors": self.worker_errors}
         return False
 
 
@@ -103,8 +110,8 @@ def _validate(adapter, cfg):
     validate_launch_settings(cfg.launch_mode, cfg.launch_controller,
                              cfg.controller_prefix_tokens, cfg.controller_wait_tokens)
     if (getattr(adapter, "uses_chat_api", False)
-            or adapter.name != "qwen3_tool_call" or not cfg.enable_thinking):
-        raise ValueError("Launch timing requires the Qwen3 completion adapter with thinking enabled")
+            or adapter.name not in ("qwen3_tool_call", "qwen3.5_tool_call") or not cfg.enable_thinking):
+        raise ValueError("Launch timing requires a Qwen completion adapter with thinking enabled")
     if (cfg.continue_after_dispatch or cfg.hybrid_name_loose_first
             or cfg.min_tokens_first_probe or cfg.theta_decay_per_retry):
         raise ValueError("Launch timing uses the collected D2 policy: fixed confidence, "
@@ -116,7 +123,9 @@ def _validate(adapter, cfg):
 
 
 async def _predict(session, http, adapter, prompt_ids, visible_ids, visible_text, cfg):
-    ids = prediction_prompt_ids(adapter.tokenizer, prompt_ids, visible_ids, visible_text)
+    from .qwen import FORK_PREFIX
+    ids = prediction_prompt_ids(adapter.tokenizer, prompt_ids, visible_ids, visible_text,
+                                fork_prefix=getattr(adapter, "fork_prefix", FORK_PREFIX))
     budget = min(cfg.probe_max_tokens, cfg.context_window_tokens - len(ids))
     if budget <= 0:
         raise ValueError("The prediction prompt fills the context window")
@@ -130,11 +139,11 @@ async def _predict(session, http, adapter, prompt_ids, visible_ids, visible_text
     # can only be committed against a separately completed, exact Actor call.
     logprobs = adapter.extract_probe_logprobs(choice.get("logprobs"))
     call = adapter.parse_probe_tool_call(choice.get("text", ""))
-    return call, adapter.span_confidence(logprobs, skip_first=True), logprobs
+    return call, adapter.span_confidence(logprobs, skip_first=True), logprobs, choice
 
 
 async def run_timed_retry_turn(session, client, adapter, messages, executor, turn,
-                              cfg: RetryTurnConfig):
+                              cfg: RetryTurnConfig, *, prestarted=None, successor=None):
     """Execute one live turn; only the first launch decision is learned."""
     from .turn_runner import _append_tool_messages, _fork_point
 
@@ -151,13 +160,34 @@ async def run_timed_retry_turn(session, client, adapter, messages, executor, tur
         raise ValueError("The Actor prompt fills the context window")
     http = PrefixHttpClient(client.base_url, client.model, client.timeout_s)
     state = StreamState()
+    actor_prestart_ms = 0.0
+    if prestarted is not None:
+        from .successor import actor_request
+        if (prestarted.request != actor_request(http, adapter, messages, cfg)
+                or prestarted.request_id != cfg.main_request_id):
+            raise ValueError("Prestarted Actor does not match the actual next request")
+        state = prestarted.state
+        actor_prestart_ms = (start - prestarted.started_at) * 1000
     probes = []
     spec_task = spec_call = committed_retry = None
     spec_dispatch_ms = spec_finished_ms = None
     d3_count = 0
 
-    async with _TurnResources(cfg.d3_clear) as resources:
-        resources.main_task = asyncio.create_task(http.stream(
+    def failure_evidence():
+        env = getattr(executor, 'env', None)
+        return {"turn": turn, "prompt_token_count": len(prompt_ids), "prompt_token_ids": prompt_ids,
+                "environment_at_failure": ({"agent_db": env.get_db_hash(), "user_db": env.get_user_db_hash()}
+                                           if env is not None else None),
+                "main_max_tokens": budget,
+                "context_window": cfg.context_window_tokens,
+                "configured_completion_budget": cfg.baseline_max_tokens,
+                "budget_limited_by": ("context" if budget < cfg.baseline_max_tokens else "completion"),
+                "main_finish_reason": state.finish_reason, "main_token_ids": list(state.token_ids),
+                "baseline_text": state.text, "usage": state.usage, "probes": probes,
+                "completion_valid": False, "elapsed_ms": elapsed_ms()}
+
+    async with _TurnResources(cfg.d3_clear, failure_evidence) as resources:
+        resources.main_task = prestarted.task if prestarted is not None else asyncio.create_task(http.stream(
             session, prompt_ids, state, max_tokens=budget, seed=cfg.seed,
             stop=adapter.main_stop, request_id=cfg.main_request_id,
         ), name="spork-actor")
@@ -187,9 +217,10 @@ async def run_timed_retry_turn(session, client, adapter, messages, executor, tur
                  "probe_error": None}
             probes.append(p)
             call = confidence = None
+            prediction = {}
             logprobs = {}
             try:
-                call, confidence, logprobs = await _predict(
+                call, confidence, logprobs, prediction = await _predict(
                     session, http, adapter, prompt_ids, visible_ids, text, cfg)
             except Exception as error:
                 p["probe_error"] = f"{type(error).__name__}: {error}"
@@ -198,6 +229,7 @@ async def run_timed_retry_turn(session, client, adapter, messages, executor, tur
                      probe_tool_name=call["name"] if call else None,
                      probe_tool_args=call.get("arguments") if call else None,
                      probe_parse_ok=call is not None, probe_logprobs=logprobs)
+            p["prediction"] = prediction
             if call is not None and cfg.d3_set is not None and not main.done():
                 try:
                     info = await cfg.d3_set(call, prompt)
@@ -225,13 +257,18 @@ async def run_timed_retry_turn(session, client, adapter, messages, executor, tur
                         spec_finished_ms = elapsed_ms()
 
                 spec_task = resources.start_worker("speculative_tool", execute_candidate)
+                if successor is not None:
+                    from .qwen import FORK_PREFIX
+                    successor.on_dispatch(spec_task, call,
+                                          getattr(adapter, "fork_prefix", FORK_PREFIX) + prediction.get("text", ""), main,
+                                          parent_state=state, prompt_ids=prompt_ids)
                 break
 
         await main
         if state.finish_reason != "stop":
             raise RuntimeError(f"Incomplete Actor generation: finish_reason={state.finish_reason!r}")
         main_observed_ms = elapsed_ms()
-        main_end_ms = elapsed_ms(state.finished_at)
+        main_end_ms = max(0.0, elapsed_ms(state.finished_at))
         main_call = adapter.parse_main_tool_call(state.text)
         if formal_action_started(state.text) and main_call is None:
             raise RuntimeError("Actor produced an unparsable tool call")
@@ -243,6 +280,8 @@ async def run_timed_retry_turn(session, client, adapter, messages, executor, tur
         canonical_dispatch_ms = canonical_end_ms = None
         if gate_match:
             execution = await asyncio.shield(spec_task)
+            if successor is not None:
+                successor.before_parent_commit()
             commit_speculative(executor, execution)
             tool_result = execution.text
             spec_wall_s, tool_real_wall_s = execution.wall_s, execution.real_wall_s
@@ -256,14 +295,18 @@ async def run_timed_retry_turn(session, client, adapter, messages, executor, tur
             canonical_end_ms = elapsed_ms()
         ready_ms = elapsed_ms()
         if has_tool:
-            _append_tool_messages(messages, state.text, tool_result)
+            _append_tool_messages(messages, state.text, tool_result,
+                                  history_mode=cfg.tool_history_mode, canonical_call=main_call)
         hit_name = bool(spec_call and main_call and spec_call.get("name") == main_call.get("name"))
         entry = {
             "turn": turn, "fork_point": _fork_point(turn), "mode": "spork_retry",
+            "tool_history_mode": cfg.tool_history_mode,
             "gate_variant": "args_exact_strict", "max_retries": cfg.max_retries,
             "confidence_threshold": cfg.confidence_threshold, "continue_after_dispatch": False,
             "main_max_tokens": budget,
-            "main_first_token_ms": elapsed_ms(state.first_output_at) if state.first_output_at else None,
+            "main_first_token_ms": max(0.0, elapsed_ms(state.first_output_at)) if state.first_output_at else None,
+            "actor_prestart_ms": actor_prestart_ms, "main_prestarted": prestarted is not None,
+            "main_usage": state.usage, "prompt_token_count": len(prompt_ids),
             "main_end_ms": main_end_ms, "main_result_observed_ms": main_observed_ms,
             "main_result_wait_ms": max(0, main_observed_ms - main_end_ms),
             "tool_result_ready_ms": ready_ms, "first_token_timeout": False,
