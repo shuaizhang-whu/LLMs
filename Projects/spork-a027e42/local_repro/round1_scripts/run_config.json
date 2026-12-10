@@ -1,0 +1,31 @@
+{
+  "reference": {
+    "paper": "https://arxiv.org/html/2607.03333v1",
+    "commit": "a027e4287758affd1fd4ecd0e1e79991faad1804",
+    "hardware": "1x H20-3e, TP=1",
+    "baseline_p95_s": 59.4,
+    "d1_d2_p95_s": 49.8
+  },
+  "run": {
+    "hardware_per_lane": "2x NVIDIA A40, TP=2",
+    "gpu_pairs": [[4,5],[6,7]],
+    "ports": [8044,8046],
+    "model": "/data/zhangs/LLMs/Models/Qwen/Qwen3.5-35B-A3B",
+    "served_alias": "qwen35-a3b",
+    "client_json_template": "/data/zhangs/LLMs/Models/Qwen3-4B",
+    "actor_tool_boundary_token": 248058,
+    "server": "plain vLLM HTTP 0.19.1, BF16, prefix caching, no token speculation",
+    "per_server_settings": "serve.sh",
+    "per_client_settings": "eval.sh",
+    "order_per_lane": ["baseline","d1_d2"],
+    "seed": 42, "temperature": 0, "thinking": true,
+    "max_tool_rounds": 8, "forced_final_after_limit": true,
+    "agent_context_budget": 32768, "max_actor_tokens": 8192,
+    "tool_floor_s": 2, "d2_max_retries": 5, "d2_retry_token_step": 50,
+    "d2_confidence_threshold": 0.90, "d2_probe_max_tokens": 160,
+    "task_ids_and_data_hashes": "plan.json",
+    "precheck": "both arms on retail:11, excluded from formal timing",
+    "formal": "155 fixed tasks, one run per task per arm on the same server, 310 task timings total",
+    "primary": "pooled upstream error-free wall_s per arm, sorted[floor(0.95*N)], reduction = 1 - P95(d1_d2)/P95(baseline)"
+  }
+}

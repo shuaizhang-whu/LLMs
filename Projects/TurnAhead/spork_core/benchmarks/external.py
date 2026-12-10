@@ -263,7 +263,7 @@ def verify_server(status, manifest, phase, root):
     config = status["server_config"]
     profile = manifest["serving_profile"]
     startup = config["startup_serving"]
-    expected = profile["token_speculation"]["Origin" if phase == "origin" else "spork"]
+    expected = profile["token_speculation"][{"origin": "Origin", "methods": "spork", "nospec": "nospec"}[phase]]
     workers = status["workers"]
     if (config["project_root"] != str(root) or config["vllm_version"] != manifest["vllm_version"]
             or config.get("experiment_profile") != "external_qwen32"

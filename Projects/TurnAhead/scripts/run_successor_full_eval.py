@@ -109,7 +109,7 @@ def analyze(output, manifest):
         matched = {"n": len(paired), "mean_s": {
             c: statistics.mean(g[c]["wall_s"] for g in paired) if paired else None
             for c in manifest["configs"]}}
-        if manifest.get("workload") in external.WORKLOADS and paired:
+        if manifest.get("workload") in external.WORKLOADS and paired and manifest["configs"] == external.ARMS:
             means = matched["mean_s"]
             matched["relative_time_saved"] = {
                 "spork_vs_Origin": 1 - means["spork"] / means["Origin"],
@@ -168,8 +168,9 @@ def analyze(output, manifest):
 def prepare(args):
     solo = getattr(args, "workload", None) == "telecom-solo"
     independent = getattr(args, "workload", None) in external.WORKLOADS
+    serial_ngram = independent and args.configs == "nospec"
     if independent:
-        if (args.configs.split(",") != external.ARMS or args.model_family != "qwen3"
+        if (not serial_ngram and args.configs.split(",") != external.ARMS or args.model_family != "qwen3"
                 or args.serving_mode != "invariant" or args.scope != "all"):
             raise ValueError("External evaluation uses Qwen3 invariant serving and Origin,spork,raw")
         selected, task_map, external_files = external.task_plan(args.workload, args.seed, args.task_ids)
@@ -193,7 +194,7 @@ def prepare(args):
     if json_moe and (configs not in (["Origin"], ["spork", "raw"], ["Origin", "spork", "raw"]) or args.serving_mode != "standard"
                      or args.workload != "airline-retail"):
         raise ValueError("MoE JSON comparison requires airline-retail, standard service, Origin,spork,raw")
-    if (not selected or ("spork" not in configs and not json_moe) or len(configs) != len(set(configs))
+    if (not selected or ("spork" not in configs and not json_moe and not serial_ngram) or len(configs) != len(set(configs))
             or set(configs) - ({"Origin"} if independent or json_moe else set()) - {"spork", "nospec", "raw", "raw_fallback", "confirmed", "serial", "actor_only", "raw_no_probe"}):
         raise ValueError("Select unique configs from spork,nospec,raw,raw_fallback,confirmed,serial,actor_only,raw_no_probe including spork")
     family = getattr(args, "model_family", "qwen3")
@@ -323,6 +324,12 @@ def prepare(args):
             "Origin": "Serial agent, no predictor, no early tool/next actor, no server draft model",
             "spork": manifest["config_semantics"]["spork"], "raw": manifest["config_semantics"]["raw"]}
 
+        if serial_ngram:
+            manifest["config_semantics"] = {"nospec": "Serial agent, server n-gram, no predictor or draft registration"}
+            manifest["serving_profile"]["visible_devices"] = os.environ["SPORK_SERVE_DEVICES"]
+            manifest["serving_profile"]["token_speculation"] = {"nospec": external.NGRAM}
+            manifest["schedule_policy"] = "One serial n-gram run per case in frozen workload order"
+    if independent and not serial_ngram:
         # The two methods alternate in their own service phase.
         for i in range(0, len(schedule), 3):
             order = ["Origin", "spork", "raw"] if (i//3)%2 == 0 else ["Origin", "raw", "spork"]
@@ -566,7 +573,7 @@ def require_matching_trajectories(report, manifest):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--workload", choices=["airline-retail", "telecom-solo", *external.WORKLOADS], default="airline-retail")
-    p.add_argument("--external-phase", choices=["origin", "methods"],
+    p.add_argument("--external-phase", choices=["origin", "methods", "nospec"],
                    help="Select the matching server for an external workload; shares one frozen plan")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--scope", choices=["all", "train", "validation", "test"], default="all")
@@ -593,6 +600,8 @@ def main():
         p.error("Positive budgets and a nonnegative tool floor are required")
     if args.run and args.workload in external.WORKLOADS and not args.external_phase:
         p.error("Choose the external service phase: origin or methods")
+    if args.run and args.workload in external.WORKLOADS and ((args.configs == "nospec") != (args.external_phase == "nospec")):
+        p.error("The nospec arm requires the nospec service phase")
     manifest, task_map = prepare(args)
     unit = "actor steps per user message" if args.workload in external.WORKLOADS else "turns each"
     print(f'Prepared {len(manifest["tasks"])} tasks, {len(manifest["schedule"])} runs, up to {args.max_turns} {unit}: {args.output}', flush=True)
