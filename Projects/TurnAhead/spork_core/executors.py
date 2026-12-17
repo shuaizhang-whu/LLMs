@@ -293,6 +293,34 @@ class Tau2ToolExecutor:
         return text, wall, real_wall, artificial_sleep
 
 
+class VersionedTau2ToolExecutor(Tau2ToolExecutor):
+    """Share a published snapshot across reads. Every write works on a private copy."""
+
+    def __init__(self, env, floor_s=0.5, extra_s=0.0):
+        super().__init__(env, floor_s, extra_s)
+        self.read_names = frozenset(
+            name for name in env.tools.tools
+            if env.tools.tool_type(name) == "read" and not env.tools.tool_mutates_state(name)
+        )
+
+    def fork_at(self, state):
+        return type(self)(state, self.floor_s, self.extra_s)
+
+    def execute_speculative(self, tool_call):
+        if tool_call.get("name") not in self.read_names:
+            return super().execute_speculative(tool_call)
+        snapshot = self.env
+        text, wall, real, sleep = self._execute_on_env(snapshot, tool_call)
+        return SpeculativeToolExecution(text, wall, real, sleep, state=snapshot)
+
+    def execute(self, tool_call):
+        if tool_call.get("name") in self.read_names:
+            return super().execute(tool_call)
+        execution = super().execute_speculative(tool_call)
+        self.commit_speculative(execution)
+        return execution.text, execution.wall_s
+
+
 def execute_speculative(executor: ToolExecutor, tool_call: dict) -> SpeculativeToolExecution:
     method = getattr(executor, "execute_speculative", None)
     if callable(method):

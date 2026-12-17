@@ -1073,6 +1073,7 @@ class RetryTurnConfig:
     launch_controller: Any = None
     controller_prefix_tokens: int = 32
     controller_wait_tokens: int = 64
+    stream_json_probe_gate: bool = False
 
 
 def _resolve_retry_main_stop(model_adapter: ModelAdapter, cfg: RetryTurnConfig) -> list[str]:

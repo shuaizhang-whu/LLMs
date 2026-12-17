@@ -1,0 +1,193 @@
+--- a/spork_unified_eval.py
++++ b/spork_unified_eval.py
+@@ -46,6 +46,7 @@
+     CachedToolExecutor,
+     LatencyFloorToolExecutor,
+     Tau2ToolExecutor,
++    VersionedTau2ToolExecutor,
+ )
+ from spork_core.qwen import QwenToolCallAdapter, Qwen35ToolCallAdapter
+ from spork_core.turn_runner import TurnConfig, RetryTurnConfig, run_baseline_turn, run_spork_turn, run_spork_retry_turn, run_spork_cross_turn
+@@ -564,6 +565,7 @@
+                 theta_decay_per_retry=args.d2_theta_decay_per_retry,
+                 min_tokens_first_probe=args.d2_min_tokens_first_probe,
+                 continue_after_dispatch=args.d2_continue_after_dispatch,
++                stream_gate=args.d2_stream_gate,
+             )
+             # D3-in-HTTP: wire sidecar token-injection hooks for d1_d2_d3.
+             # Acceptance metrics (gate_match/hit_name) are computed identically to
+@@ -724,7 +726,8 @@
+                 tau2_tools = load_tools(domain)
+                 adapter = adapter_cls(tokenizer, tau2_tools)
+                 env = get_environment(domain)
+-                executor = Tau2ToolExecutor(env, floor_s=args.tau2_floor)
++                executor_cls = VersionedTau2ToolExecutor if args.tau2_versioned_reads else Tau2ToolExecutor
++                executor = executor_cls(env, floor_s=args.tau2_floor)
+                 executor = maybe_wrap_tool_executor(args, executor, config_key)
+                 messages = [
+                     {"role": "system", "content": tau2_sys},
+@@ -983,7 +986,12 @@
+                         help="In replay mode, fall back to the real executor on cache miss.")
+     parser.add_argument("--tool-cache-per-config", action="store_true",
+                         help="Write/read separate cache files per config instead of sharing one cache.")
++    parser.add_argument("--tau2-versioned-reads", action="store_true")
++    parser.add_argument("--d2-stream-gate", action="store_true")
+     args = parser.parse_args()
++    if args.d2_stream_gate or args.tau2_versioned_reads:
++        if (args.benchmark, args.model_name, args.configs) != ("tau2", "qwen35-a3b", "d1_d2"):
++            parser.error("These test variants require the tau2 Qwen JSON D1+D2 arm.")
+ 
+     # Default N per benchmark (tau2 = all).
+     if args.n == 0:
+--- a/spork_core/executors.py
++++ b/spork_core/executors.py
+@@ -284,6 +284,31 @@
+         return text, wall, real_wall, artificial_sleep
+ 
+ 
++
++class VersionedTau2ToolExecutor(Tau2ToolExecutor):
++    """Reads use the published environment. A write always creates a new version."""
++    def __init__(self, env, floor_s=0.5, extra_s=0.0):
++        super().__init__(env, floor_s, extra_s)
++        self.read_names = frozenset(
++            name for name in env.tools.tools
++            if env.tools.tool_type(name) == "read" and not env.tools.tool_mutates_state(name)
++        )
++
++    def execute_speculative(self, tool_call):
++        if tool_call.get("name") not in self.read_names:
++            return super().execute_speculative(tool_call)
++        text, wall, real, sleep = self._execute_on_env(self.env, tool_call)
++        return SpeculativeToolExecution(text=text, wall_s=wall, real_wall_s=real,
++                                        artificial_sleep_s=sleep)
++
++    def execute(self, tool_call):
++        if tool_call.get("name") in self.read_names:
++            return super().execute(tool_call)
++        execution = super().execute_speculative(tool_call)
++        self.commit_speculative(execution)
++        return execution.text, execution.wall_s
++
++
+ def execute_speculative(executor: ToolExecutor, tool_call: dict) -> SpeculativeToolExecution:
+     method = getattr(executor, "execute_speculative", None)
+     if callable(method):
+--- a/spork_core/turn_runner.py
++++ b/spork_core/turn_runner.py
+@@ -1041,6 +1041,7 @@
+ @dataclass
+ class RetryTurnConfig:
+     """Config for D2 multi-probe retry."""
++    stream_gate: bool = False
+     max_retries: int = 5
+     confidence_threshold: float = 0.90
+     retry_token_step: int = 50
+@@ -1229,6 +1230,7 @@
+             probe_dispatch_abs = time.time()
+             probe_dispatch_ms = (probe_dispatch_abs - t0) * 1000.0
+ 
++            early_stop = None
+             probe_error = None
+             probe_logprobs = {}
+             probe_call = None
+@@ -1276,7 +1278,15 @@
+                         enable_thinking=cfg.enable_thinking,
+                         observed_main_prefix=observed_prefix,
+                     )
+-                    probe_coro = client.complete(
++                    if cfg.stream_gate:
++                        from functools import partial
++                        from .gated_probe import complete_probe
++                        threshold = max(cfg.confidence_threshold - retry_idx * cfg.theta_decay_per_retry, 0.3)
++                        complete = partial(complete_probe, client, main_task=main_task,
++                                           adapter=model_adapter, threshold=threshold)
++                    else:
++                        complete = client.complete
++                    probe_coro = complete(
+                         session,
+                         probe_prompt,
+                         max_tokens=cfg.probe_max_tokens,
+@@ -1291,7 +1301,9 @@
+                     else:
+                         choice, probe_wall_s = await probe_coro
+                     probe_logprobs = model_adapter.extract_probe_logprobs(choice.get("logprobs"))
+-                    probe_call = model_adapter.parse_probe_tool_call(choice.get("text", ""))
++                    early_stop = choice.get("early_stop")
++                    if not early_stop:
++                        probe_call = model_adapter.parse_probe_tool_call(choice.get("text", ""))
+             except asyncio.TimeoutError:
+                 probe_wall_s = time.time() - probe_dispatch_abs
+                 probe_error = f"timeout_after_{cfg.probe_timeout_s:.1f}s"
+@@ -1321,6 +1333,8 @@
+                 "probe_error": probe_error,
+                 "dispatched": False,
+             }
++            if early_stop:
++                probe_entry["early_stop"] = early_stop
+             probes.append(probe_entry)
+ 
+             # D3-in-HTTP: register this probe's predicted body as draft tokens in
+--- /dev/null
++++ b/spork_core/gated_probe.py
+@@ -0,0 +1,60 @@
++"""Stream the author JSON probe; stop when its scored span cannot pass the gate."""
++import asyncio
++import json
++import time
++
++import aiohttp
++
++
++def rejects(adapter, logprobs, threshold):
++    confidence = adapter.span_confidence(adapter.extract_probe_logprobs(logprobs), skip_first=True)
++    return confidence is not None and confidence < threshold
++
++
++async def complete_probe(client, session, prompt, *, main_task, adapter, threshold, **kwargs):
++    body = client.request_body(prompt, stream=True, **kwargs)
++    start = time.monotonic()
++
++    async def read():
++        for attempt in range(3):
++            choice = {"text": "", "logprobs": {"tokens": [], "token_logprobs": [], "top_logprobs": []}}
++            try:
++                async with session.post(client.completions_url, json=body,
++                                        timeout=aiohttp.ClientTimeout(total=client.timeout_s)) as response:
++                    response.raise_for_status()
++                    async for line in response.content:
++                        if not line.startswith(b"data:"):
++                            continue
++                        data = line[5:].strip()
++                        if data == b"[DONE]":
++                            return choice
++                        packet = json.loads(data)
++                        if "error" in packet:
++                            raise RuntimeError(str(packet["error"]))
++                        if not packet.get("choices"):
++                            continue
++                        delta = packet["choices"][0]
++                        choice["text"] += delta.get("text") or ""
++                        lp = choice["logprobs"]
++                        check_span = len(lp["token_logprobs"]) < 16
++                        for key in lp:
++                            lp[key].extend((delta.get("logprobs") or {}).get(key) or [])
++                        if check_span and rejects(adapter, lp, threshold):
++                            choice["early_stop"] = "low_confidence"
++                            return choice
++                    raise ConnectionError("probe stream closed before DONE")
++            except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, RuntimeError) as exc:
++                if attempt == 2:
++                    raise RuntimeError(f"streaming probe failed after 3 attempts: {exc}") from exc
++                await asyncio.sleep(2 ** attempt)
++
++    pending = asyncio.create_task(read())
++    try:
++        await asyncio.wait((pending, main_task), return_when=asyncio.FIRST_COMPLETED)
++        if pending.done():
++            return pending.result(), time.monotonic() - start
++        return {"text": "", "logprobs": {}, "early_stop": "main_finished"}, time.monotonic() - start
++    finally:
++        if not pending.done():
++            pending.cancel()
++            await asyncio.gather(pending, return_exceptions=True)

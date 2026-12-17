@@ -81,7 +81,10 @@ class PrefixHttpClient:
             body["stream_options"] = {"include_usage": True}
         return body
 
-    async def complete(self, session, prompt_ids, **kwargs):
+    async def complete(self, session, prompt_ids, *, probe_gate=None, **kwargs):
+        if probe_gate is not None:
+            from .gated_json_probe import complete_gated
+            return await complete_gated(self, session, prompt_ids, *probe_gate, **kwargs)
         body = self.body(prompt_ids, **kwargs)
         t0 = time.perf_counter()
         async with session.post(self.base_url + "/completions", json=body,

@@ -121,7 +121,7 @@ def _validate(adapter, cfg):
         raise ValueError("Invalid timing runner budgets or confidence threshold")
 
 
-async def _predict(session, http, adapter, prompt_ids, visible_ids, visible_text, cfg):
+async def _predict(session, http, adapter, prompt_ids, visible_ids, visible_text, cfg, main_task=None):
     if hasattr(adapter, "prediction_prompt_ids"):
         ids = adapter.prediction_prompt_ids(prompt_ids, visible_ids, visible_text)
     else:
@@ -129,8 +129,11 @@ async def _predict(session, http, adapter, prompt_ids, visible_ids, visible_text
     budget = min(cfg.probe_max_tokens, cfg.context_window_tokens - len(ids))
     if budget <= 0:
         raise ValueError("The prediction prompt fills the context window")
+    gate = {}
+    if cfg.stream_json_probe_gate:
+        gate = {"probe_gate": (adapter, cfg.confidence_threshold, main_task)}
     request = http.complete(session, ids, max_tokens=budget, stop=adapter.probe_stop,
-                            logprobs=5, seed=cfg.seed)
+                            logprobs=5, seed=cfg.seed, **gate)
     if cfg.probe_timeout_s > 0:
         choice = await asyncio.wait_for(request, timeout=cfg.probe_timeout_s)
     else:
@@ -141,6 +144,9 @@ async def _predict(session, http, adapter, prompt_ids, visible_ids, visible_text
     logprobs["raw_probe_text"] = choice.get("text", "")
     logprobs["probe_finish_reason"] = choice.get("finish_reason")
     logprobs["probe_token_ids"] = choice.get("token_ids")
+    if choice.get("early_stop"):
+        logprobs["early_stop"] = choice["early_stop"]
+        return None, None, logprobs
     call = adapter.parse_probe_tool_call(choice.get("text", ""))
     return call, adapter.span_confidence(logprobs, skip_first=True), logprobs
 
@@ -217,7 +223,7 @@ async def run_timed_retry_turn(session, client, adapter, messages, executor, tur
             logprobs = {}
             try:
                 call, confidence, logprobs = await _predict(
-                    session, http, adapter, prompt_ids, visible_ids, text, cfg)
+                    session, http, adapter, prompt_ids, visible_ids, text, cfg, main)
             except Exception as error:
                 p["probe_error"] = f"{type(error).__name__}: {error}"
             p.update(probe_end_ms=elapsed_ms(), confidence=confidence,
